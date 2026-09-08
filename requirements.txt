@@ -1,0 +1,15 @@
+# MAVERICK — Multi-model Adversarial Validation Engine with
+#            Reasoning and Interactive Critique Kernel
+
+ollama>=0.3.0            # local LLM inference (all debate roles)
+psutil>=5.9.0            # real-time RAM probing for the model router
+chromadb>=0.5.0          # persistent local memory
+faster-whisper>=1.0.0    # speech to text
+sounddevice>=0.4.6       # microphone capture
+numpy>=1.24.0
+pyttsx3>=2.90            # offline text to speech
+fastapi>=0.100.0         # web UI backend
+uvicorn>=0.23.0
+python-multipart>=0.0.6
+PyQt6>=6.5.0             # desktop app
+PyQt6-WebEngine>=6.5.0   # offline map window

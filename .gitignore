@@ -1,0 +1,25 @@
+# ── Generated map data (6.4 GB; rebuild with MAP_SETUP.md) ──────────────────
+data/
+map_assets/
+planetiler.jar
+
+# ── Python environment ──────────────────────────────────────────────────────
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ── Private runtime state ───────────────────────────────────────────────────
+# ChromaDB store holding facts the assistant remembered about its user.
+jarvis_data/
+*.sqlite3
+
+# ── Local editor and tool settings ──────────────────────────────────────────
+.claude/
+.vscode/
+.idea/
+
+# ── Office lock files and scratch output ────────────────────────────────────
+~$*
+*.tmp
+letter_to_xi_jin_ping.txt
