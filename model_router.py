@@ -289,7 +289,12 @@ class ModelRouter:
 
     def keep_alive_for(self, role: str):
         """Short keep-alive when two models cannot be resident at once."""
-        d = self.evaluate()
+        return self.keep_alive_from(self.evaluate())
+
+    @staticmethod
+    def keep_alive_from(d: RouteDecision):
+        """Keep-alive implied by one fixed decision, for callers that must not
+        re-route partway through a task."""
         if d.dual_resident or d.proposer == d.adversary:
             return None                  # let Ollama use its default
         return SEQUENTIAL_KEEP_ALIVE

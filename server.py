@@ -94,9 +94,12 @@ def stage_json(s) -> dict:
         "seconds": round(s.seconds, 1),
         "objections": [
             {"severity": o.severity, "text": o.text,
-             "verdict": o.verdict, "response": o.response}
+             "verdict": o.verdict, "response": o.response,
+             "target": getattr(o, "target", 0),
+             "novelty": getattr(o, "novelty", None)}
             for o in s.objections
         ],
+        "data":    getattr(s, "data", {}) or {},
     }
 
 
@@ -113,6 +116,7 @@ def delib_json(d) -> dict:
         "metrics":    d.metrics(),
         "stages":     [stage_json(s) for s in d.stages],
         "route":      route_json(),
+        "coupling":   getattr(d, "coupling", {}) or {},
     }
     # A survival answer that computed a route carries it, so the web map can
     # draw the same line the prose describes.

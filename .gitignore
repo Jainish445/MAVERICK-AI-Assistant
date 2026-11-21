@@ -13,6 +13,8 @@ __pycache__/
 # ChromaDB store holding facts the assistant remembered about its user.
 jarvis_data/
 *.sqlite3
+# Probe calibration is specific to the model weights on this machine.
+.maverick_calibration.json
 
 # ── Local editor and tool settings ──────────────────────────────────────────
 .claude/

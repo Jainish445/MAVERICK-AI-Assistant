@@ -56,7 +56,8 @@ def print_stage(stage):
         print(f"    {line}")
     for i, o in enumerate(stage.objections, 1):
         if stage.kind == "challenge":
-            print(f"    ({i}) [{o.severity}] {o.text}")
+            target = f"  → claim {o.target}" if getattr(o, "target", 0) else ""
+            print(f"    ({i}) [{o.severity}] {o.text}{target}")
 
 
 def print_summary(delib):

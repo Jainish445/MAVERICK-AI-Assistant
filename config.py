@@ -147,6 +147,41 @@ ROLE_MAX_TOKENS = {
     "chat":      500,
 }
 
+# ── Diogenes: coupling below the text ─────────────────────────
+# Each switch is independent, so any combination can be ablated. With all of
+# them False the engine behaves exactly as the text-only version did.
+#
+#   PROBES      one-token YES/NO belief probes on each claim, under both model
+#               families, calibrated per model so the two can be compared.
+#   TOKEN_UNC   read the proposer's token distributions and score how
+#               committed it was on each claim. Measured, not shown.
+#   STEER       show the adversary those signals, so its attention is directed
+#               by the other model's internal state rather than its prose.
+#               Turn off to test whether the signals predict concessions on
+#               their own, without the adversary being told about them.
+#   STRUCTURED  schema-constrained objections (with the claim each attacks)
+#               and defences (one verdict per objection number).
+#   EMBED       objection novelty by sentence-embedding similarity instead of
+#               comparing the first 60 characters.
+COUPLING_PROBES     = True
+COUPLING_TOKEN_UNC  = True
+COUPLING_STEER      = True
+COUPLING_STRUCTURED = True
+COUPLING_EMBED      = True
+
+PROBE_MAX_CLAIMS = 5
+
+# MiniLM cosine above which two objections count as the same fault. Calibrated
+# on 20 labelled pairs including same-topic hard negatives: 75% accuracy, no
+# false merges, but it still misses half of genuine rewordings. Conservative
+# on purpose: a missed repeat costs one extra round, a false merge ends the
+# debate early.
+NOVELTY_THRESHOLD = 0.54
+
+# Per-model probe calibration, measured once and cached here.
+PROBE_CALIBRATION_PATH = _os.path.join(
+    _os.path.dirname(_os.path.abspath(__file__)), ".maverick_calibration.json")
+
 # Any query scoring at or above this on the triage heuristic is escalated to
 # the adversarial pipeline when ADVERSARIAL_MODE == "auto".
 TRIAGE_THRESHOLD = 2

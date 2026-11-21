@@ -47,6 +47,48 @@ separate output structures.
   inserted as computed and never paraphrased by a 3B model, which would round,
   drop or invent them.
 
+## Coupling below the text
+
+A plain debate passes text between models, which is exactly what published
+multi-agent debate already does. DIOGENES also couples its models through their
+**probability distributions**, the one representation two different model
+families share. (Activations and KV caches cannot be passed between qwen and
+llama without a trained translator: tokenizer, depth, width and positional
+encoding all differ, and independently trained networks sit in unrelated bases.)
+
+| Switch in `config.py` | What it does |
+|---|---|
+| `COUPLING_PROBES` | One-token YES/NO probe on each claim under **both** families, read as log-odds and Platt-calibrated per model on 16 anchor statements, so the two can be compared |
+| `COUPLING_TOKEN_UNC` | Scores how committed the author's model was on each claim, from its token distributions (not the sampled token, which at temperature 0.6 is partly noise) |
+| `COUPLING_STEER` | Tells the adversary where the author was unsure and where the families disagree, so its attention is directed by the other model's internal state |
+| `COUPLING_STRUCTURED` | Schema-constrained objections that name the claim they attack, and defences that answer each objection by number |
+| `COUPLING_EMBED` | Detects a repeated objection by embedding similarity instead of its first 60 characters |
+
+Each switch is independent. With all five off, the engine sends the models
+byte-for-byte what the text-only engine sent; `test_coupling.py` checks that
+against the committed version, so an ablation compares like with like.
+
+Measured with `python bench_coupling.py` on qwen2.5:3b and llama3.2:3b:
+
+| | |
+|---|---|
+| Rank agreement between families, all 16 claims | Spearman +0.69 |
+| Rank agreement, contested claims only | −0.14 (n = 6) |
+| Opposite judgements | 3 of 16, all on contested claims |
+| Errors on 10 labelled facts | llama 0, qwen 0 |
+| Repeated objections caught, 10 labelled pairs | prefix 0/10 · embedding 5/10, 0 false merges |
+
+What these do **not** show yet: that the signals change debate outcomes.
+`python bench_coupling.py --debates N` runs debates with steering *off* and
+tests whether objections aimed at low-commitment or disputed claims are
+conceded more often. That has not been run at a sample size worth reporting.
+
+Known limits: token-level commitment still mixes genuine doubt with synonym
+choice; qwen is strongly biased toward NO on non-obvious claims, so absolute
+gaps partly measure bias (hence the rank statistic); the embedding threshold
+was chosen on the same 20 pairs it is scored on; and signals attach to the
+opening position only, since later revisions have no distributions of their own.
+
 ## Architecture
 
 ![Architecture](MAVERICK_architecture.png)
@@ -95,6 +137,14 @@ python test_geo.py
 
 22 checks over the geography engine: tile decoding, graph connectivity,
 routing, place resolution and position estimation.
+
+```bash
+python test_coupling.py
+```
+
+14 checks over the below-the-text coupling, with Ollama and the embedding
+model replaced by fakes, so it runs in seconds. Includes the check that the
+engine with every coupling switch off matches the committed engine call for call.
 
 ## Measured on the target hardware
 

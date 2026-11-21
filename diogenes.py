@@ -29,11 +29,13 @@ from dataclasses import dataclass, field
 
 import ollama
 
+import config
 from config import (
     AGENT_NAME, DIOGENES_NAME, USER_NAME, DEBATE_ROUNDS, EARLY_CONVERGENCE,
     ROLE_TEMPERATURE, ROLE_MAX_TOKENS,
 )
 from model_router import ROUTER
+import coupling as CP
 
 # ── Severity taxonomy the adversary must tag its objections with ─────────────
 SEVERITIES = ["CRITICAL", "MAJOR", "MINOR"]
@@ -49,6 +51,9 @@ class Objection:
     text:     str
     verdict:  str = "open"     # open | conceded | rebutted
     response: str = ""
+    target:   int = 0          # claim number attacked; 0 = the position as a whole
+    target_text: str = ""      # that claim's text, since numbering changes per round
+    novelty:  float | None = None   # 1 - max similarity to any earlier objection
 
     @property
     def resolved(self) -> bool:
@@ -65,6 +70,7 @@ class Stage:
     round:   int = 0
     seconds: float = 0.0
     objections: list = field(default_factory=list)
+    data:    dict = field(default_factory=dict)   # machine-readable payload, e.g. probes
 
 
 @dataclass
@@ -84,6 +90,10 @@ class Deliberation:
     reasons:    list = field(default_factory=list)
     stance:     str = "question"     # "claim" = the user's own words were attacked
     mode:       str = "diogenes"
+    # Sub-surface coupling evidence: flags in force, claims with their probe
+    # beliefs and token commitment, novelty per round, structured-output
+    # outcomes and any fallback taken. Empty when every coupling flag is off.
+    coupling:   dict = field(default_factory=dict)
 
     # Set by survival mode when the query was a routing request, so the UI can
     # draw the line on the map instead of only describing it in prose.
@@ -123,6 +133,7 @@ class Deliberation:
             "confidence":        self.confidence,
             "converged":         self.converged,
             "elapsed_seconds":   round(self.elapsed, 1),
+            "coupling":          dict(self.coupling.get("summary", {})),
         }
 
     def transcript(self) -> str:
@@ -291,6 +302,33 @@ Rules:
   verdict when it is actually true.
 - Never flatter the user because the position was theirs."""
 
+# Structured-output variants. Each is the text prompt plus an override, rather
+# than a rewrite, so the reasoning instructions are identical in both modes and
+# an ablation compares output format alone.
+_JSON_OBJECTIONS = """
+
+OUTPUT FORMAT OVERRIDE: ignore the one-line format shown above. Respond only
+with JSON. For each objection give its severity, the number of the claim it
+attacks as "target" (0 if it attacks the position as a whole), and the
+objection itself, in your own words, as "objection"."""
+
+_JSON_DEFENCE = """
+
+OUTPUT FORMAT OVERRIDE: ignore the line format shown above. Respond only with
+JSON. Put one entry in "responses" per objection, using the objection's
+number, CONCEDE or REBUT, and your actual reason. Then give
+"revised_position", "revised_reasoning" as a list of short steps, and
+"still_cannot_defend"."""
+
+_JSON_STEELMAN = """
+
+OUTPUT FORMAT OVERRIDE: ignore the line format shown above. Respond only with
+JSON. Put one entry in "responses" per objection, using the objection's
+number, CONCEDE or REBUT, and your actual reason. Put the strongest form of
+the position in "revised_position", its supporting steps in
+"revised_reasoning", and what it still cannot answer in
+"still_cannot_defend"."""
+
 _CHAT_SYS = f"""You are {AGENT_NAME}, a local AI assistant for {USER_NAME}.
 Personality: calm, precise, and slightly dry. You run entirely on this machine
 with no internet access.
@@ -375,25 +413,55 @@ def detect_stance(text: str) -> str:
 
 # ── Ollama call helper ───────────────────────────────────────────────────────
 
-def _call(role: str, messages: list) -> tuple[str, str, float]:
-    """Run one role's turn. Returns (text, model_used, seconds)."""
-    model = ROUTER.model_for(role)
+_ROLE_FIELD = {"proposer": "proposer", "defender": "proposer",
+               "adversary": "adversary", "arbiter": "arbiter", "chat": "chat"}
+
+
+def _call_full(role: str, messages: list, fmt=None, logprobs: bool = False,
+               route=None):
+    """One role's turn with the optional sub-surface extras.
+
+    Returns (raw_text, model, seconds, logprobs, error). The text is left
+    unstripped, because token logprobs index into it character for character.
+
+    Pass the debate's opening `route` to hold every role to that assignment.
+    Asking the router afresh on each call let a debate change models midway:
+    loading a 2 GB model moves free RAM across the starvation line, the router
+    reorders its roster, and a real run then had the position's author attack
+    its own position while a different model defended it.
+    """
+    if route is not None:
+        model = getattr(route, _ROLE_FIELD.get(role, "chat"))
+        ka = ROUTER.keep_alive_from(route)
+    else:
+        model = ROUTER.model_for(role)
+        ka = ROUTER.keep_alive_for(role)
     opts = {
         "temperature": ROLE_TEMPERATURE.get(role, 0.7),
         "num_predict": ROLE_MAX_TOKENS.get(role, 600),
     }
     kwargs = {"model": model, "messages": messages, "options": opts}
-    ka = ROUTER.keep_alive_for(role)
     if ka:
         kwargs["keep_alive"] = ka
+    if fmt is not None:
+        kwargs["format"] = fmt
+    if logprobs:
+        kwargs["logprobs"] = True
+        kwargs["top_logprobs"] = 5
 
     t0 = time.time()
     try:
         resp = ollama.chat(**kwargs)
-        text = (resp.message.content or "").strip()
+        return (resp.message.content or ""), model, time.time() - t0, \
+            getattr(resp, "logprobs", None), None
     except Exception as e:
-        text = f"[{role} unavailable: {e}]"
-    return text, model, time.time() - t0
+        return f"[{role} unavailable: {e}]", model, time.time() - t0, None, str(e)
+
+
+def _call(role: str, messages: list, route=None) -> tuple[str, str, float]:
+    """Run one role's turn. Returns (text, model_used, seconds)."""
+    text, model, secs, _, _ = _call_full(role, messages, route=route)
+    return text.strip(), model, secs
 
 
 # ── Parsing ──────────────────────────────────────────────────────────────────
@@ -492,6 +560,75 @@ def _new_serious(objections: list, previous_texts: set) -> list:
         if key not in previous_texts:
             out.append(o)
     return out
+
+
+# ── Structured turns ─────────────────────────────────────────────────────────
+
+def run_challenge(base_sys: str, context: str, prompt: str, structured: bool,
+                  stats: dict, route=None):
+    """The adversary's turn. Returns (objections, display_text, model, seconds).
+
+    Structured mode asks for schema-constrained JSON naming each objection's
+    target claim. If that yields nothing usable, the turn is re-run on the
+    text prompt rather than salvaging JSON syntax as prose objections.
+    """
+    ctx = f"\n\n{context}" if context else ""
+    spent = 0.0
+    if structured:
+        raw, model, secs, _, err = _call_full(
+            "adversary",
+            [{"role": "system", "content": base_sys + _JSON_OBJECTIONS + ctx},
+             {"role": "user", "content": prompt}],
+            fmt=CP.OBJECTION_SCHEMA, route=route)
+        spent += secs
+        items = None if err else CP.parse_structured_objections(raw)
+        if items:
+            stats["adversary_ok"] = stats.get("adversary_ok", 0) + 1
+            objs = [Objection(severity=i["severity"], text=i["text"], target=i["target"])
+                    for i in items]
+            text = "\n".join(f"[{o.severity}] {o.text}"
+                             + (f"  (claim {o.target})" if o.target else "")
+                             for o in objs)
+            return objs, text, model, spent
+        stats["adversary_fallback"] = stats.get("adversary_fallback", 0) + 1
+    text, model, secs = _call("adversary",
+                              [{"role": "system", "content": base_sys + ctx},
+                               {"role": "user", "content": prompt}],
+                              route=route)
+    return parse_objections(text), text, model, spent + secs
+
+
+def apply_structured_defence(objections: list, parsed: dict, stance: str):
+    """Record one verdict per numbered objection. Returns (display, revised).
+
+    The revised position is re-rendered in the same sections the text path
+    produces, so the arbiter and the claim splitter read either path alike.
+    """
+    lines = []
+    for n, verb, reason in parsed["responses"]:
+        if not 1 <= n <= len(objections):
+            continue
+        o = objections[n - 1]
+        if o.verdict == "open":
+            o.verdict = "conceded" if verb == "CONCEDE" else "rebutted"
+            o.response = "" if _PLACEHOLDER_RE.match(reason) else reason
+        lines.append(f"[{verb}] {n} — {reason}")
+
+    pos = parsed["revised_position"]
+    steps = "\n".join(f"{i}. {s}" for i, s in enumerate(parsed["revised_reasoning"], 1))
+    still = parsed["still_cannot_defend"]
+    revised = ""
+    if pos:
+        if stance == "claim":
+            revised = (f"STRONGEST FORM OF THE POSITION: {pos}"
+                       + (f"\nREASONING:\n{steps}" if steps else "")
+                       + (f"\nWHAT IT STILL CANNOT ANSWER: {still}" if still else ""))
+        else:
+            revised = (f"REVISED POSITION: {pos}"
+                       + (f"\nREVISED REASONING:\n{steps}" if steps else "")
+                       + (f"\nWHAT I STILL CANNOT DEFEND: {still}" if still else ""))
+    display = "\n".join(lines) + (f"\n\n{revised}" if revised else "")
+    return display, revised
 
 
 # ── Robustness scoring ───────────────────────────────────────────────────────
@@ -598,6 +735,12 @@ class DiogenesEngine:
 
     def __init__(self, memory=None):
         self.memory = memory
+        self._cal = None
+
+    def _calibrator(self):
+        if self._cal is None:
+            self._cal = CP.Calibrator()
+        return self._cal
 
     # ── Context assembly ─────────────────────────────────────────────────────
 
@@ -637,22 +780,68 @@ class DiogenesEngine:
         context = self._context(query)
         hist = (history or [])[-4:]
 
+        flags = {"probes": config.COUPLING_PROBES,
+                 "token_unc": config.COUPLING_TOKEN_UNC,
+                 "steer": config.COUPLING_STEER,
+                 "structured": config.COUPLING_STRUCTURED,
+                 "embed": config.COUPLING_EMBED}
+        coupled = any(flags.values())
+        cp = delib.coupling
+        stats = {}
+        if coupled:
+            cp.update({"flags": flags, "structured": stats,
+                       "novelty_by_round": [], "notes": []})
+        models = ([route.proposer] if route.adversary == route.proposer
+                  else [route.proposer, route.adversary])
+
         # ── 1. POSITION ──────────────────────────────────────────────────────
         # Either the user staked one, or the proposer generates one to test.
+        proposer_lp = None
         if stance == "claim":
-            proposal = query.strip()
+            proposal = raw_position = query.strip()
             emit(Stage(kind="propose", role="user", model="—",
                        text=proposal, round=1, seconds=0.0))
         else:
             sys_p = _PROPOSER_SYS + (f"\n\n{context}" if context else "")
             msgs = [{"role": "system", "content": sys_p}] + hist + \
                    [{"role": "user", "content": query}]
-            proposal, model, secs = _call("proposer", msgs)
+            raw_position, model, secs, proposer_lp, _ = _call_full(
+                "proposer", msgs, logprobs=flags["token_unc"], route=route)
+            proposal = raw_position.strip()
             emit(Stage(kind="propose", role="proposer", model=model,
                        text=proposal, round=1, seconds=secs))
 
         current_plan = proposal
         seen_serious: set = set()
+        novelty = CP.NoveltyIndex() if flags["embed"] else None
+        indexed: list = []       # objections in the order the novelty index holds them
+        repeat_of: dict = {}     # id(objection) -> the earlier objection it repeats
+
+        # ── Signals from below the text, on the opening position ─────────────
+        # Offsets come from the unstripped text, because that is what the
+        # token logprobs index into.
+        claims = CP.split_claims(raw_position) if coupled else []
+        if flags["token_unc"] and proposer_lp:
+            CP.token_uncertainty(claims, proposer_lp)
+        if flags["probes"] and claims:
+            cal = self._calibrator()
+            if any(cal.cached(m) is None for m in models):
+                emit(Stage(kind="note", role="system", model="—", text=(
+                    "Calibrating belief probes against 16 anchor statements — "
+                    "once per model, then cached.")))
+            t_probe = time.time()
+            report = CP.probe_claims(
+                claims, models, context=query if stance != "claim" else "",
+                calibrator=cal, keep_alive=ROUTER.keep_alive_from(route))
+            cp["calibration"] = {m: report[m]["calibration"] for m in report}
+            emit(Stage(kind="probe", role="system", model=" + ".join(models),
+                       text=CP.render_probes(claims, models), round=1,
+                       seconds=time.time() - t_probe,
+                       data={"claims": [c.to_dict() for c in claims],
+                             "calibration": cp["calibration"]}))
+            if not route.diverse:
+                cp["notes"].append("Same weights on both sides, so cross-family "
+                                   "disagreement cannot be measured in this debate.")
 
         # ── 2..N. CHALLENGE / DEFEND — the Interactive Critique Kernel ───────
         for rnd in range(1, rounds + 1):
@@ -671,22 +860,77 @@ class DiogenesEngine:
                     "objections that have already been addressed — find what is "
                     "still wrong, or what the revision itself broke.")
 
-            sys_a = _ADVERSARY_SYS + (f"\n\n{context}" if context else "")
-            critique, amodel, asecs = _call(
-                "adversary",
-                [{"role": "system", "content": sys_a},
-                 {"role": "user", "content": challenge_prompt}])
+            # Numbered claims give objections a target. Signals are attached
+            # to round 1 only: later positions are the defender's revision,
+            # which has no probes or token distributions of its own.
+            round_claims = claims if rnd == 1 else (
+                CP.split_claims(current_plan) if coupled else [])
+            steer = (CP.steering_block(claims, route.proposer, route.adversary,
+                                       route.diverse)
+                     if flags["steer"] and rnd == 1 and claims else "")
+            if round_claims and (flags["structured"] or steer):
+                challenge_prompt += ("\n\nCLAIMS UNDER REVIEW (numbered):\n"
+                                     + CP.numbered(round_claims))
+            if steer:
+                challenge_prompt += "\n\n" + steer
+                cp["steering"] = steer
 
-            objections = parse_objections(critique)
+            objections, critique, amodel, asecs = run_challenge(
+                _ADVERSARY_SYS, context, challenge_prompt,
+                flags["structured"], stats, route=route)
+            for o in objections:
+                if 1 <= o.target <= len(round_claims):
+                    o.target_text = round_claims[o.target - 1].text
+                else:
+                    o.target = 0
+
+            if novelty is not None:
+                sims = novelty.similarity([o.text for o in objections])
+                if sims is None:
+                    msg = (f"Embedding novelty unavailable ({novelty.error}); "
+                           "falling back to prefix matching.")
+                    cp["notes"].append(msg)
+                    emit(Stage(kind="note", role="system", model="—", text=msg))
+                    novelty = None
+                else:
+                    for o, s, j in zip(objections, sims, novelty.nearest):
+                        o.novelty = round(1.0 - s, 3)
+                        if j >= 0 and s >= novelty.threshold:
+                            repeat_of[id(o)] = indexed[j]
+                    indexed.extend(objections)
+
             emit(Stage(kind="challenge", role="adversary", model=amodel,
                        text=critique, round=rnd, seconds=asecs,
                        objections=objections))
 
-            fresh = _new_serious(objections, seen_serious)
+            if novelty is not None:
+                fresh = [o for o in objections if o.severity in SERIOUS
+                         and o.novelty is not None
+                         and (1.0 - o.novelty) < novelty.threshold]
+            else:
+                fresh = _new_serious(objections, seen_serious)
             for o in objections:
                 seen_serious.add(o.text.lower()[:60])
+            if coupled:
+                serious = [o for o in objections if o.severity in SERIOUS]
+                vals = [o.novelty for o in serious if o.novelty is not None]
+                cp["novelty_by_round"].append({
+                    "round": rnd, "serious": len(serious), "new_serious": len(fresh),
+                    "mean_novelty": round(sum(vals) / len(vals), 3) if vals else None,
+                    "method": "embedding" if novelty is not None else "prefix"})
 
             if EARLY_CONVERGENCE and rnd > 1 and not fresh:
+                # The loop stops before this round is defended. An objection
+                # judged a repeat carries the resolution its earlier form got;
+                # left open, it would be scored as a new unresolved fault, and
+                # a better repeat detector would lower robustness merely by
+                # ending debates sooner.
+                for o in objections:
+                    earlier = repeat_of.get(id(o))
+                    if o.verdict == "open" and earlier is not None and earlier.resolved:
+                        o.verdict = earlier.verdict
+                        o.response = ("same fault as an earlier objection"
+                                      + (f": {earlier.response}" if earlier.response else ""))
                 delib.converged = True
                 delib.rounds_run = rnd
                 emit(Stage(kind="note", role="system", model="—", round=rnd,
@@ -709,13 +953,28 @@ class DiogenesEngine:
                     f"OBJECTIONS RAISED AGAINST IT:\n{numbered}")
                 base_d = _DEFENDER_SYS
 
-            sys_d = base_d + (f"\n\n{context}" if context else "")
-            defence, dmodel, dsecs = _call(
-                "defender",
-                [{"role": "system", "content": sys_d},
-                 {"role": "user", "content": defend_prompt}])
-
-            revised = apply_defence(objections, defence)
+            ctx = f"\n\n{context}" if context else ""
+            parsed, dsecs = None, 0.0
+            if flags["structured"]:
+                override = _JSON_STEELMAN if stance == "claim" else _JSON_DEFENCE
+                raw, dmodel, dsecs, _, err = _call_full(
+                    "defender",
+                    [{"role": "system", "content": base_d + override + ctx},
+                     {"role": "user", "content": defend_prompt}],
+                    fmt=CP.DEFENCE_SCHEMA, route=route)
+                parsed = None if err else CP.parse_structured_defence(raw)
+                key = "defence_ok" if parsed else "defence_fallback"
+                stats[key] = stats.get(key, 0) + 1
+            if parsed:
+                defence, revised = apply_structured_defence(objections, parsed, stance)
+            else:
+                defence, dmodel, more = _call(
+                    "defender",
+                    [{"role": "system", "content": base_d + ctx},
+                     {"role": "user", "content": defend_prompt}],
+                    route=route)
+                dsecs += more
+                revised = apply_defence(objections, defence)
             current_plan = revised or current_plan
             emit(Stage(kind="defend", role="proposer", model=dmodel,
                        text=defence, round=rnd, seconds=dsecs,
@@ -732,9 +991,12 @@ class DiogenesEngine:
 
         origin = (f"{USER_NAME}'S OWN POSITION" if stance == "claim"
                   else "POSITION PROPOSED IN ANSWER TO THE QUESTION")
+        probed = [c for c in claims if c.beliefs]
+        probe_block = (CP.render_probes(probed, models) + "\n\n") if probed else ""
         arb_prompt = (
             f"QUESTION OR CLAIM FROM THE USER:\n{query}\n\n"
             f"{origin}:\n{proposal}\n\n"
+            f"{probe_block}"
             f"OBJECTION LEDGER:\n{ledger}\n\n"
             f"AFTER {delib.rounds_run} ROUND(S) OF CRITIQUE:\n{current_plan}\n\n"
             f"Deliver the verdict.")
@@ -743,7 +1005,8 @@ class DiogenesEngine:
         verdict, vmodel, vsecs = _call(
             "arbiter",
             [{"role": "system", "content": sys_arb},
-             {"role": "user", "content": arb_prompt}])
+             {"role": "user", "content": arb_prompt}],
+            route=route)
         emit(Stage(kind="arbitrate", role="arbiter", model=vmodel,
                    text=verdict, seconds=vsecs, round=delib.rounds_run))
 
@@ -765,7 +1028,57 @@ class DiogenesEngine:
         delib.residual = _extract_residual(verdict) or [
             o.text for o in all_objs if not o.resolved][:3]
 
+        if coupled:
+            self._summarise_coupling(delib, claims, route)
         return delib
+
+    @staticmethod
+    def _summarise_coupling(delib: Deliberation, claims: list, route) -> None:
+        """Condense the sub-surface evidence, and keep one row per round-1
+        objection that named a probed claim — the rows the concession test
+        needs (does a low-commitment or disputed claim get conceded more?)."""
+        cp = delib.coupling
+        gaps, flips = [], 0
+        if route.diverse:
+            for c in claims:
+                g = CP.disagreement(c, route.proposer, route.adversary)
+                if g is None:
+                    continue
+                gaps.append(g)
+                pa, pb = c.beliefs[route.proposer].p, c.beliefs[route.adversary].p
+                flips += (pa - 0.5) * (pb - 0.5) < 0
+
+        by_idx = {c.idx: c for c in claims}
+        rows = []
+        for s in delib.stages:
+            if s.kind != "challenge" or s.round != 1:
+                continue
+            for o in s.objections:
+                c = by_idx.get(o.target)
+                if c is None:
+                    continue
+                own = c.beliefs.get(route.adversary)
+                rows.append({
+                    "severity": o.severity, "verdict": o.verdict, "target": o.target,
+                    "uncertainty": c.uncertainty,
+                    "gap": CP.disagreement(c, route.proposer, route.adversary)
+                           if route.diverse else None,
+                    "adversary_p": own.p if own and own.valid else None})
+
+        objs = delib.all_objections()
+        st = cp.get("structured", {})
+        cp["claims"] = [c.to_dict() for c in claims]
+        cp["targets"] = rows
+        cp["summary"] = {
+            "claims": len(claims),
+            "probe_gap_mean": round(sum(gaps) / len(gaps), 3) if gaps else None,
+            "probe_gap_max": round(max(gaps), 3) if gaps else None,
+            "probe_flips": flips if gaps else None,
+            "targeted": sum(1 for o in objs if o.target),
+            "structured_fallbacks": st.get("adversary_fallback", 0)
+                                    + st.get("defence_fallback", 0),
+            "steered": bool(cp.get("steering")),
+        }
 
     # ── Single-model fast path (no debate) ───────────────────────────────────
 

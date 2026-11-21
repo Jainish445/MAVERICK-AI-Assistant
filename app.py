@@ -160,6 +160,7 @@ STAGE_LABEL = {
     "defend":    "DEFENCE",
     "arbitrate": "VERDICT",
     "note":      "ROUTING",
+    "probe":     "BELIEF PROBE",
 }
 
 APP_STYLE = f"""
@@ -1539,6 +1540,7 @@ class MainWindow(QWidget):
             "defend":    ("DEFENDING",   C_PROPOSER),
             "arbitrate": ("ARBITRATING", C_ARBITER),
             "note":      ("ROUTING",     C_DIM),
+            "probe":     ("PROBING",     C_DIM),
         }.get(stage.kind)
         if label:
             self.bar.set_status(label[0], label[1])

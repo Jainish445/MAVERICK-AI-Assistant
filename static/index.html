@@ -1086,7 +1086,7 @@ const kernelEl = document.getElementById('kernel');
 
 const STAGE_LABEL = {
   propose: 'PROPOSAL', challenge: 'CHALLENGE', defend: 'DEFENCE',
-  arbitrate: 'VERDICT', note: 'ROUTING',
+  arbitrate: 'VERDICT', note: 'ROUTING', probe: 'BELIEF PROBE',
 };
 
 function el(tag, cls, text) {
@@ -1111,7 +1111,8 @@ function renderStage(stage) {
     stage.objections.forEach((o, i) => {
       const row = el('div', 'objection');
       row.appendChild(el('span', `sev ${o.severity}`, o.severity));
-      row.appendChild(el('span', 'otext', `${i + 1}. ${o.text}`));
+      row.appendChild(el('span', 'otext',
+        `${i + 1}. ${o.text}` + (o.target ? `  → claim ${o.target}` : '')));
       card.appendChild(row);
     });
   }

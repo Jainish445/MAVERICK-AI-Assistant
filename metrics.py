@@ -32,6 +32,10 @@ class Run:
     critical:    int = 0
     robustness:  float = 0.0
     confidence:  str = "—"
+    probe_gap:   float | None = None   # mean cross-family calibrated disagreement
+    probe_flips: int | None = None     # claims the two families judged oppositely
+    targeted:    int = 0               # objections that named the claim they attack
+    steered:     bool = False
     at:          float = field(default_factory=time.time)
 
 
@@ -74,6 +78,7 @@ class Telemetry:
     def record(self, delib):
         route = getattr(delib, "route", None)
         m = delib.metrics() if hasattr(delib, "metrics") else {}
+        cpl = m.get("coupling") or {}
         run = Run(
             mode=getattr(delib, "mode", "assistant"),
             query=(delib.query or "")[:70],
@@ -87,6 +92,10 @@ class Telemetry:
             critical=m.get("critical", 0),
             robustness=m.get("robustness", 0.0),
             confidence=m.get("confidence", "—"),
+            probe_gap=cpl.get("probe_gap_mean"),
+            probe_flips=cpl.get("probe_flips"),
+            targeted=cpl.get("targeted", 0),
+            steered=bool(cpl.get("steered", False)),
         )
         with self._lock:
             self.runs.append(run)
@@ -150,6 +159,14 @@ class Telemetry:
             "same_weights": {"runs": len(same),
                              "avg_robustness": avg(same, "robustness"),
                              "avg_objections": avg(same, "objections")},
+            "coupling": {
+                "probed_runs": len(probed := [r for r in runs if r.probe_gap is not None]),
+                "avg_probe_gap": round(sum(r.probe_gap for r in probed) / len(probed), 3)
+                                 if probed else None,
+                "flips_total": sum(r.probe_flips or 0 for r in probed),
+                "steered_runs": sum(1 for r in runs if r.steered),
+                "targeted_total": sum(r.targeted for r in runs),
+            },
         }
 
 
@@ -194,6 +211,15 @@ COMPLEXITY = [
     ("diogenes", "Robustness scoring", "O(N)", "N = distinct objections."),
     ("diogenes", "Stance detection", "O(len(text))",
      "Pure regex, no model call, so it is free to run on every message."),
+    ("coupling", "Belief probes", "O(C x M) calls",
+     "C claims x M model families, one generated token each; batched per "
+     "model so sequential loading swaps once per model."),
+    ("coupling", "Probe calibration", "O(A x M) calls, once",
+     "A = 16 anchor statements per model, cached by model digest."),
+    ("coupling", "Token commitment", "O(T)",
+     "T = proposer tokens; logprobs come from the forward pass already paid for."),
+    ("coupling", "Objection novelty", "O(K x S x d)",
+     "K new objections x S seen, d = 384-dim embeddings; one matrix product."),
     ("router", "Model selection", "O(M)",
      "M = installed models. Re-probed on an 8 s timer, not per token."),
     ("survival", "Position survey", "O(T x F)",
@@ -249,6 +275,13 @@ def report() -> str:
         if cf["runs"] and sw["runs"]:
             lines.append("    (a same-weights debate also carries a fixed -6 "
                          "robustness penalty)")
+        c = d["coupling"]
+        lines.append("  BELOW-THE-TEXT COUPLING")
+        lines.append(f"    probed debates {c['probed_runs']}   "
+                     f"avg cross-family gap {c['avg_probe_gap']}   "
+                     f"opposite judgements {c['flips_total']}   "
+                     f"steered {c['steered_runs']}   "
+                     f"targeted objections {c['targeted_total']}")
         lines.append("")
 
     free = t.sample_ram()
