@@ -8,7 +8,6 @@ failure — it is confidently wrong in ways that are invisible to whoever is
 relying on it. MAVERICK answers by routing work across several local models
 rather than trusting one, and shows you what the disagreement found.
 
-B.Tech capstone project (BCSE497J Project I), VIT.
 
 ---
 
